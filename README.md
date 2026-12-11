@@ -19,7 +19,11 @@ It's one Python file that needs only the standard library (Python 3.8+ with Tkin
   - Microsoft's Patch Tuesday data ([MSRC](https://msrc.microsoft.com/update-guide)) compared against your exact build to find unpatched CVEs.
   - Warns if your Windows version no longer gets security updates.
   - Outdated third-party apps via `winget`.
-- **Prioritisation:** each finding is ranked P1 (urgent) to P4 (low) using severity and CVSS, the [CISA Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog, and [FIRST EPSS](https://www.first.org/epss/) exploit-likelihood scores.
+- **Prioritisation:** each finding you can fix is ranked P1 (urgent) to P4 (low). The ranking uses:
+  - your distribution's own rating (Debian urgency, Ubuntu priority), falling back to generic CVSS scores
+  - the [CISA Known Exploited Vulnerabilities](https://www.cisa.gov/known-exploited-vulnerabilities-catalog) catalog
+  - [FIRST EPSS](https://www.first.org/epss/) exploit-likelihood scores
+- **Watch list:** issues with no fix released yet are kept separate from the to-do list. Issues your distribution rates "unimportant" are hidden unless you ask for them.
 - **Recommended actions:** the exact commands to run (`apt`, `dnf`, `zypper`, `pacman`, `winget`, Windows Update), with a button to copy them all.
 - **Background checks:** scheduled scans using Task Scheduler, a systemd user timer or cron, with desktop notifications when a new issue appears.
 - **Reports:** export to HTML, CSV or JSON.
@@ -47,12 +51,27 @@ Then click **Scan now**.
 
 > Tip: refresh your package lists first (e.g. `sudo apt update`), so PatchWatch knows about the newest fixes.
 
+## Reading the results
+
+| Card / label | Meaning | What to do |
+|---|---|---|
+| **Updates to install (fixes N issues)** | Package updates waiting on this machine, and how many known vulnerabilities they fix | Run the command on the **Recommended actions** tab, usually one `apt upgrade` |
+| **P1 Urgent** | Actively exploited, or critical and likely to be exploited soon | Install the fix today |
+| **P2 High / P3 Medium / P4 Low** | Fixable issues by severity | Covered by the same update |
+| **Exploited in the wild** | On CISA's list of vulnerabilities confirmed to be used in attacks (or flagged by Microsoft) | Fix first; if there's no fix, consider removing or disabling the software |
+| **Watch** | No fix released for your system yet | Nothing to install. Keep updating; it gets fixed when a patch arrives |
+| **Minor** (hidden by default) | Your distribution rates it unimportant, often because it doesn't affect how the package is built | No action needed |
+
+A typical Linux machine has thousands of known CVEs on record, which is normal. What matters is installing available updates promptly and paying attention to anything marked urgent or exploited.
+
+**Copying:** select rows in a table and press **Ctrl+C**, or right-click for more options (copy ID, copy fix command, copy all rows). Text panes can be selected and copied the same way.
+
 ## Command line
 
 ```
 python3 patchwatch.py --cli                 # text report, no window
 python3 patchwatch.py --html report.html    # also --csv / --json
-python3 patchwatch.py --cli --all           # include issues with no fix yet
+python3 patchwatch.py --cli --all           # include the watch list and minor items
 ```
 
 The `--cli` exit code is `1` when an urgent issue with a fix is found, which is handy in scripts.

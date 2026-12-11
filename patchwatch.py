@@ -349,29 +349,53 @@ class Finding:
     urls: List[str] = field(default_factory=list)
     is_new: bool = False
     first_seen: str = ""
+    distro_rating: str = ""      # the distribution's own rating, e.g. Debian "unimportant", Ubuntu "medium"
+    severity_source: str = ""    # where the severity came from (distro vs generic CVSS)
+    minor: bool = False          # the distribution rates this as unimportant/negligible
 
     @property
     def priority(self) -> int:
         epss = self.epss or 0.0
-        if self.kev or (self.severity == "Critical" and epss >= 0.1):
+        if self.kev:
             return 1
-        if self.severity in ("Critical", "High") or epss >= 0.1:
-            return 2
-        if self.severity == "Medium":
-            return 3
-        return 4
+        if self.minor:
+            return 4
+        if self.severity == "Critical" and epss >= 0.1:
+            p = 1
+        elif self.severity in ("Critical", "High") or epss >= 0.1:
+            p = 2
+        elif self.severity == "Medium":
+            p = 3
+        else:
+            p = 4
+        if not self.fix_available and epss < 0.1:
+            p = max(p, 3)   # nothing to install yet: it goes on the watch list, not the to-do list
+        return p
+
+    @property
+    def watch(self) -> bool:
+        """No fix yet and not minor: something to keep an eye on."""
+        return not self.fix_available and not self.minor
 
     @property
     def priority_label(self) -> str:
+        if self.watch and not self.kev:
+            return "Watch"
+        if self.minor and not self.kev:
+            return "Minor"
         return PRIORITY_LABELS[self.priority]
 
     def sort_key(self):
-        return (self.priority, not self.fix_available, -(self.epss or 0), -(self.cvss or 0), self.id)
+        return (self.priority, not self.fix_available, self.minor, -(self.epss or 0), -(self.cvss or 0), self.id)
 
     def links(self) -> List[Tuple[str, str]]:
         out = []
         for c in self.cves[:12]:
             out.append((f"{c} on NVD", f"https://nvd.nist.gov/vuln/detail/{c}"))
+        if self.source.startswith("OSV.dev (Debian") and self.cves:
+            out.insert(0, ("Debian security tracker", f"https://security-tracker.debian.org/tracker/{self.cves[0]}"))
+        if self.source.startswith("OSV.dev (Ubuntu") and self.cves:
+            out.insert(0, ("Ubuntu CVE page", f"https://ubuntu.com/security/{self.cves[0]}"))
         for a in self.advisories[:12]:
             out.append((f"{a} on OSV.dev", f"https://osv.dev/vulnerability/{urllib.parse.quote(a)}"))
         for u in self.urls:
@@ -402,7 +426,7 @@ class Action:
 class ScanOptions:
     msrc_months: int = 3
     windows_product: Optional[str] = None  # None = auto-detect
-    max_cve_lookups: int = 800
+    max_cve_lookups: int = 2500
     use_epss: bool = True
 
 
@@ -530,7 +554,29 @@ def osv_cves(v: dict) -> List[str]:
     return out
 
 
+MINOR_RATINGS = {"unimportant", "negligible"}
+
+
+def osv_distro_rating(v: dict, name: str, eco: str) -> str:
+    """The distribution's own rating for this package: Debian 'urgency' or Ubuntu 'priority'."""
+    for s in v.get("severity") or []:
+        if s.get("type") == "Ubuntu" and s.get("score"):
+            return str(s["score"]).strip().lower()
+    for exact in (True, False):
+        for aff in v.get("affected") or []:
+            pkg = aff.get("package") or {}
+            e = pkg.get("ecosystem", "")
+            if pkg.get("name") != name or (e != eco if exact else e.split(":")[0] != eco.split(":")[0]):
+                continue
+            es = aff.get("ecosystem_specific") or {}
+            r = es.get("urgency") or es.get("priority") or es.get("severity")
+            if r:
+                return str(r).strip().lower().rstrip("*")
+    return ""
+
+
 def osv_severity(v: dict) -> Tuple[str, Optional[float]]:
+    """Generic severity (CVSS where available)."""
     label = "Unknown"
     for s in v.get("severity") or []:
         t, sc = s.get("type", ""), s.get("score", "")
@@ -549,6 +595,21 @@ def osv_severity(v: dict) -> Tuple[str, Optional[float]]:
             if label != "Unknown":
                 break
     return label, None
+
+
+def apply_distro_rating(f: Finding, distro: str) -> None:
+    r = f.distro_rating
+    if not r:
+        return
+    if r in MINOR_RATINGS:
+        f.minor = True
+        f.severity = "Low"
+        f.severity_source = f"{distro} rates it {r}"
+    elif r == "end-of-life":
+        f.severity_source = f"{distro} no longer provides security support for this package"
+    elif normalize_severity(r) != "Unknown":
+        f.severity = normalize_severity(r)
+        f.severity_source = f"{distro} rating: {r}"
 
 
 def osv_fixed_version(v: dict, name: str, eco: str) -> str:
@@ -702,6 +763,7 @@ class LinuxScanner:
                 cves = osv_cves(v) or [vid]
                 fixed = osv_fixed_version(v, name, eco)
                 sev, score = osv_severity(v)
+                rating = osv_distro_rating(v, name, eco)
                 summary = osv_summary(v)
                 for c in cves:
                     f = per.get(c)
@@ -718,10 +780,16 @@ class LinuxScanner:
                         f.fix_available = True
                     if score is not None and (f.cvss is None or score > f.cvss):
                         f.cvss = score
+                    if rating and rating not in ("not yet assigned", "untriaged", "unknown"):
+                        if not f.distro_rating or rating in MINOR_RATINGS or c in vid:
+                            f.distro_rating = rating
                     if sev != "Unknown" and SEV_RANK[sev] < SEV_RANK[f.severity]:
                         f.severity = sev
+                        f.severity_source = "generic CVSS score"
                     if summary and (c in vid or not f.title):
                         f.title = summary
+            for f in per.values():
+                apply_distro_rating(f, "Ubuntu" if eco.startswith("Ubuntu") else eco.split(":")[0])
             findings.extend(per.values())
         return findings
 
@@ -800,12 +868,21 @@ class LinuxScanner:
                 f.update_ready = "-"
                 f.remediation = "No fixed version published by the distribution yet. Monitor, or mitigate."
         res.findings.extend(findings)
+        res.extra["updates_available"] = len(upg)
+        eol = sorted({f.package for f in findings if f.distro_rating == "end-of-life"})
+        if eol:
+            res.actions.append(Action(3, f"{len(eol)} installed package{'s' if len(eol) != 1 else ''} no longer "
+                                         f"get{'s' if len(eol) == 1 else ''} security updates from Debian",
+                                      "Debian's security team has stopped supporting these. If you don't use them, "
+                                      "removing them removes their vulnerabilities: " + ", ".join(eol[:25]),
+                                      [f"apt-cache rdepends --installed {eol[0]}   # check what needs it first"]))
 
         # pending upgrades that OSV didn't flag (still worth installing)
         flagged = {b for f in findings for b in f.binaries}
         others = sorted(set(upg) - flagged)
 
         fixable_ready = sorted({b for f in findings if f.update_ready == "Yes" for b in f.binaries if b in upg})
+        res.extra["updates_fixing"] = len(fixable_ready)
         if fixable_ready:
             top = min(f.priority for f in findings if f.update_ready == "Yes")
             n = sum(1 for f in findings if f.update_ready == "Yes")
@@ -823,7 +900,7 @@ class LinuxScanner:
                     res.actions.append(Action(1, "Fix actively exploited CVEs with the Ubuntu 'pro fix' tool",
                                               "Ubuntu's tool resolves the exact packages for each CVE.",
                                               [f"sudo pro fix {c}" for c in urgent]))
-        not_ready = [f for f in findings if f.update_ready == "No"]
+        not_ready = [f for f in findings if f.update_ready == "No" and not f.minor]
         if not_ready:
             res.actions.append(Action(min(f.priority for f in not_ready),
                                       f"{len(not_ready)} fixes are published but not yet offered to this machine",
@@ -895,6 +972,7 @@ class LinuxScanner:
                 "Run 'sudo apk update' - if still not offered, upgrade to a newer Alpine release."
                 if f.fix_available else "No fix published yet.")
         res.findings.extend(findings)
+        res.extra["updates_available"] = len(upg)
         ready = sorted({b for f in findings if f.update_ready == "Yes" for b in f.binaries if b in upg})
         if ready:
             res.actions.append(Action(min(f.priority for f in findings if f.update_ready == "Yes"),
@@ -986,6 +1064,7 @@ class LinuxScanner:
                              else f"sudo {tool} upgrade {f.package}")
             f.urls = [_errata_url(a) for a in f.advisories[:3] if _errata_url(a)]
         res.findings.extend(per.values())
+        res.extra["updates_available"] = len(adv_sev) or len({f.package for f in per.values()})
         if per:
             top = min(f.priority for f in per.values())
             urgent_adv = sorted({a for f in per.values() if f.priority <= 2 for a in f.advisories})
@@ -1033,6 +1112,7 @@ class LinuxScanner:
                 severity=normalize_severity(upd.get("severity")), cves=cves, update_ready="Yes",
                 source="zypper", remediation=f"sudo zypper patch --category security   # includes {name}",
                 advisories=[], fixed=upd.get("edition", "")))
+        res.extra["updates_available"] = len(res.findings)
         if res.findings:
             res.actions.append(Action(min(f.priority for f in res.findings),
                                       f"Install {len(res.findings)} security patches", "",
@@ -1065,6 +1145,7 @@ class LinuxScanner:
                     update_ready="Yes" if fixed.strip() else "-", source="arch-audit",
                     remediation="sudo pacman -Syu" if fixed.strip() else "No fix released yet.",
                     urls=[f"https://security.archlinux.org/package/{name}"]))
+        res.extra["updates_available"] = len({f.package for f in res.findings if f.fix_available})
         if res.findings:
             res.actions.append(Action(min(f.priority for f in res.findings),
                                       "Update the system (Arch only supports full upgrades)", "",
@@ -1250,6 +1331,7 @@ class WindowsScanner:
         # ---- winget ----
         self.progress(70, "Checking applications for available upgrades (winget)")
         self.winget_check(res)
+        res.extra["updates_available"] = len(pending_kbs) + sum(1 for f in res.findings if f.source == "winget")
 
         if info.get("RebootPending"):
             res.actions.append(Action(2, "Restart Windows to finish installing updates",
@@ -1467,6 +1549,21 @@ def parse_winget_table(out: str) -> List[dict]:
 # =============================================================================
 # Orchestration + enrichment
 # =============================================================================
+def summarize(res: ScanResult) -> dict:
+    act = [f for f in res.findings if f.fix_available and not f.minor]
+    ready_issues = [f for f in act if f.update_ready.startswith("Yes")]
+    ready_pkgs = {b for f in ready_issues for b in (f.binaries or [f.package])}
+    return {
+        "p": {p: sum(1 for f in act if f.priority == p) for p in (1, 2, 3, 4)},
+        "kev": sum(1 for f in res.findings if f.kev),
+        "updates": res.extra.get("updates_available", len(ready_pkgs)),
+        "ready_issues": len(ready_issues),
+        "watch": sum(1 for f in res.findings if f.watch),
+        "minor": sum(1 for f in res.findings if f.minor),
+        "total": len(res.findings),
+    }
+
+
 def kev_relevant(entry: dict, res: ScanResult, terms_norm: List[str]) -> bool:
     vendor = (entry.get("vendorProject") or "").lower()
     product = (entry.get("product") or "").lower()
@@ -1496,7 +1593,14 @@ def run_scan(opts: ScanOptions, log: LogFn, progress: ProgressFn) -> ScanResult:
     res.started = started.strftime("%Y-%m-%d %H:%M:%S")
 
     # --- fill severity gaps from upstream CVE records (NVD data mirrored in OSV) ---
-    unknown = sorted({c for f in res.findings if f.severity == "Unknown" and f.cvss is None for c in f.cves})
+    need = [f for f in res.findings if f.severity == "Unknown" and f.cvss is None and not f.minor]
+    need.sort(key=lambda f: not f.fix_available)        # things you can act on first
+    unknown, seen_c = [], set()
+    for f in need:
+        for c in f.cves:
+            if c not in seen_c:
+                seen_c.add(c)
+                unknown.append(c)
     unknown = unknown[: opts.max_cve_lookups]
     if unknown:
         progress(70, f"Looking up CVSS scores for {len(unknown)} CVEs")
@@ -1517,6 +1621,7 @@ def run_scan(opts: ScanOptions, log: LogFn, progress: ProgressFn) -> ScanResult:
                     best = s
             if best:
                 f.severity, f.cvss = best
+                f.severity_source = f.severity_source or "generic CVSS score"
 
     # --- CISA KEV ---
     progress(84, "Checking CISA Known Exploited Vulnerabilities catalog")
@@ -1568,10 +1673,12 @@ def run_scan(opts: ScanOptions, log: LogFn, progress: ProgressFn) -> ScanResult:
             if n_kev and "exploited" not in a.title:
                 a.title += f" - {n_kev} actively exploited"
     res.actions.sort(key=lambda a: a.priority)
-    counts = {p: sum(1 for f in res.findings if f.priority == p) for p in (1, 2, 3, 4)}
-    log("Findings by priority: " + ", ".join(f"{PRIORITY_LABELS[p]}={n}" for p, n in counts.items()))
+    sm = summarize(res)
+    log("To fix now: " + ", ".join(f"{PRIORITY_LABELS[p]}={n}" for p, n in sm["p"].items())
+        + f" | watch list (no fix yet)={sm['watch']} | minor={sm['minor']} | updates to install={sm['updates']}")
     res.finished = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    progress(100, f"Scan complete - {len(res.findings)} findings, {len(res.actions)} recommended actions")
+    progress(100, f"Scan complete - {sm['updates']} updates to install (fixing {sm['ready_issues']} issues), "
+                  f"{sm['watch']} on the watch list")
     return res
 
 
@@ -1596,7 +1703,8 @@ def export_csv(res: ScanResult, path: str) -> None:
 def export_html(res: ScanResult, path: str) -> None:
     e = html.escape
     colors = {1: "#b91c1c", 2: "#c2410c", 3: "#a16207", 4: "#1d4ed8"}
-    counts = {p: sum(1 for f in res.findings if f.priority == p) for p in (1, 2, 3, 4)}
+    sm = summarize(res)
+    counts = sm["p"]
     parts = [f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{APP_NAME} report - {e(res.system.get('Hostname') or res.system.get('Computer') or '')}</title>
 <style>
 body{{font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;margin:32px auto;max-width:1200px;color:#1f2937;padding:0 16px}}
@@ -1610,9 +1718,13 @@ th,td{{text-align:left;padding:6px 8px;border-bottom:1px solid #f1f5f9;vertical-
 <h1>{APP_NAME} vulnerability &amp; patch report</h1>
 <div class="muted">{e(res.system.get('Operating system', ''))} · scanned {e(res.finished)}</div>
 <div class="cards">"""]
+    parts.append(f'<div class="card" style="background:#047857"><b>{sm["updates"]}</b>Updates to install '
+                 f'(fix {sm["ready_issues"]} issues)</div>')
     for p in (1, 2, 3, 4):
         parts.append(f'<div class="card" style="background:{colors[p]}"><b>{counts[p]}</b>{PRIORITY_LABELS[p]}</div>')
-    parts.append("</div><h2>System</h2><table>")
+    parts.append(f'<div class="card" style="background:#475569"><b>{sm["watch"]}</b>Watch list (no fix yet)</div>')
+    parts.append(f'</div><p class="muted">Priority counts are issues you can fix now. {sm["minor"]} issues your '
+                 'distribution rates unimportant are left out of the tables.</p><h2>System</h2><table>')
     for k, v in res.system.items():
         parts.append(f"<tr><th>{e(k)}</th><td>{e(str(v))}</td></tr>")
     parts.append("</table>")
@@ -1627,18 +1739,28 @@ th,td{{text-align:left;padding:6px 8px;border-bottom:1px solid #f1f5f9;vertical-
             parts.append("<pre>" + e("\n".join(a.commands)) + "</pre>")
         for l in a.links:
             parts.append(f'<p><a href="{e(l)}">{e(l)}</a></p>')
-    parts.append("<h2>Findings</h2><table><tr><th>Priority</th><th>ID</th><th>Package / product</th><th>Installed</th>"
-                 "<th>Fixed in</th><th>Ready</th><th>Severity</th><th>CVSS</th><th>EPSS</th><th>Summary</th></tr>")
-    for f in res.findings:
+    def table(title, items):
+        if not items:
+            return
+        parts.append(f"<h2>{e(title)} ({len(items)})</h2><table><tr><th>Priority</th><th>ID</th><th>Package / product</th>"
+                     "<th>Installed</th><th>Fixed in</th><th>Ready</th><th>Severity</th><th>CVSS</th><th>EPSS</th>"
+                     "<th>Summary</th></tr>")
+        for f in items:
+            row(f)
+        parts.append("</table>")
+
+    def row(f):
         link = f"https://nvd.nist.gov/vuln/detail/{f.id}" if f.id.startswith("CVE-") else (f.urls[0] if f.urls else "")
         idcell = f'<a href="{e(link)}">{e(f.id)}</a>' if link else e(f.id)
         parts.append(
             f'<tr><td><span class="pill" style="background:{colors[f.priority]}">{f.priority_label}</span></td>'
-            f"<td>{idcell}{'<div class=kev>Exploited</div>' if f.kev else ''}{'<div><b>NEW</b></div>' if f.is_new else ''}</td><td>{e(f.package)}</td>"
-            f"<td>{e(f.installed)}</td><td>{e(f.fixed or 'no fix yet')}</td><td>{e(f.update_ready)}</td>"
-            f"<td>{e(f.severity)}</td><td>{'' if f.cvss is None else f.cvss}</td>"
+            f"<td>{idcell}{'<div class=kev>Exploited</div>' if f.kev else ''}{'<div><b>NEW</b></div>' if f.is_new else ''}</td>"
+            f"<td>{e(f.package)}</td><td>{e(f.installed)}</td><td>{e(f.fixed or 'no fix yet')}</td>"
+            f"<td>{e(f.update_ready)}</td><td>{e(f.severity)}</td><td>{'' if f.cvss is None else f.cvss}</td>"
             f"<td>{'' if f.epss is None else f'{f.epss:.1%}'}</td><td>{e(f.title)}</td></tr>")
-    parts.append("</table>")
+
+    table("Fixable now", [f for f in res.findings if f.fix_available and (not f.minor or f.kev)])
+    table("Watch list - no fix released yet", [f for f in res.findings if f.watch])
     rel = [a for a in res.advisories if a["status"]]
     if rel:
         parts.append("<h2>Recently exploited vulnerabilities relevant to this system (CISA KEV)</h2><table>"
@@ -2007,6 +2129,8 @@ if tk is not None:
                 ("kev", "Exploited", 85), ("epss", "EPSS", 60), ("cvss", "CVSS", 55),
                 ("severity", "Severity", 75), ("title", "Summary", 420)]
 
+        VIEWS = ["Fixable now", "Watch list (no fix yet)", "Everything"]
+
         def __init__(self):
             super().__init__()
             self.title(f"{APP_NAME} - Vulnerability & Patch Advisor")
@@ -2059,7 +2183,8 @@ if tk is not None:
 
         def _vars(self):
             self.var_status = tk.StringVar(value="Ready. Click 'Scan now' to check this computer.")
-            self.var_hide_nofix = tk.BooleanVar(value=True)
+            self.var_view = tk.StringVar(value=self.VIEWS[0])
+            self.var_minor = tk.BooleanVar(value=False)
             self.var_kev_only = tk.BooleanVar(value=False)
             self.var_new_only = tk.BooleanVar(value=False)
             self.var_minsev = tk.StringVar(value="All priorities")
@@ -2067,7 +2192,7 @@ if tk is not None:
             self.var_months = tk.IntVar(value=3)
             self.var_product = tk.StringVar(value="Auto-detect")
             self.var_relevant = tk.BooleanVar(value=True)
-            for v in (self.var_hide_nofix, self.var_kev_only, self.var_new_only, self.var_minsev, self.var_search):
+            for v in (self.var_view, self.var_minor, self.var_kev_only, self.var_new_only, self.var_minsev, self.var_search):
                 v.trace_add("write", lambda *_: self.refresh_findings())
             self.var_relevant.trace_add("write", lambda *_: self.refresh_kev())
 
@@ -2097,26 +2222,38 @@ if tk is not None:
             # summary cards
             cards = ttk.Frame(root)
             cards.pack(fill="x", pady=(12, 8))
-            self.card_vars = {}
-            specs = [(1, "Urgent"), (2, "High"), (3, "Medium"), (4, "Low"),
-                     ("kev", "Exploited in the wild"), ("ready", "Fixes ready to install")]
+            self.card_vars, self.card_labels = {}, {}
+            specs = [("ready", "Updates to install"), (1, "Urgent"), (2, "High"), (3, "Medium"), (4, "Low"),
+                     ("kev", "Exploited in the wild"), ("watch", "Watch list (no fix yet)")]
+            other = {"ready": ("#065f46", "#ecfdf5"), "kev": ("#7f1d1d", "#fff1f2"), "watch": ("#334155", "#f1f5f9")}
             for key, label in specs:
-                fg, bg = PRIO_COLORS.get(key, ("#0f172a", "white")) if isinstance(key, int) else \
-                    (("#7f1d1d", "#fff1f2") if key == "kev" else ("#065f46", "#ecfdf5"))
+                fg, bg = PRIO_COLORS[key] if isinstance(key, int) else other[key]
                 fr = tk.Frame(cards, bg=bg, highlightthickness=1, highlightbackground="#e2e8f0")
-                fr.pack(side="left", padx=(0, 10), ipadx=16, ipady=4)
-                v = tk.StringVar(value="–")
+                fr.pack(side="left", padx=(0, 10), ipadx=14, ipady=4)
+                v, lv = tk.StringVar(value="–"), tk.StringVar(value=label)
                 tk.Label(fr, textvariable=v, bg=bg, fg=fg, font=self.fonts["big"]).pack(anchor="w")
-                tk.Label(fr, text=label, bg=bg, fg=fg, font=self.fonts["small"]).pack(anchor="w")
-                self.card_vars[key] = v
+                tk.Label(fr, textvariable=lv, bg=bg, fg=fg, font=self.fonts["small"], justify="left").pack(anchor="w")
+                self.card_vars[key], self.card_labels[key] = v, lv
+                if key == "watch":
+                    for w in (fr, *fr.winfo_children()):
+                        w.bind("<Button-1>", lambda e: self.var_view.set(self.VIEWS[1]))
+                elif key in (1, 2, 3, 4, "ready"):
+                    for w in (fr, *fr.winfo_children()):
+                        w.bind("<Button-1>", lambda e: self.var_view.set(self.VIEWS[0]))
+            ttk.Label(cards, style="Status.TLabel", justify="left", wraplength=230, text=(
+                "Urgent–Low count issues you can fix now. The watch list has issues with no fix "
+                "released yet - nothing to install, just keep updating.")).pack(side="left", padx=(4, 0))
 
             # options
             opts = ttk.Frame(root)
             opts.pack(fill="x", pady=(2, 6))
-            ttk.Label(opts, text="Show:").pack(side="left")
-            ttk.Combobox(opts, textvariable=self.var_minsev, width=16, state="readonly",
-                         values=["All priorities", "P1 only", "P1–P2", "P1–P3"]).pack(side="left", padx=(4, 12))
-            ttk.Checkbutton(opts, text="Hide issues with no fix yet", variable=self.var_hide_nofix).pack(side="left")
+            ttk.Label(opts, text="View:").pack(side="left")
+            ttk.Combobox(opts, textvariable=self.var_view, width=22, state="readonly",
+                         values=self.VIEWS).pack(side="left", padx=(4, 10))
+            ttk.Combobox(opts, textvariable=self.var_minsev, width=13, state="readonly",
+                         values=["All priorities", "P1 only", "P1–P2", "P1–P3"]).pack(side="left", padx=(0, 10))
+            ttk.Checkbutton(opts, text="Include minor (distro says unimportant)",
+                            variable=self.var_minor).pack(side="left")
             ttk.Checkbutton(opts, text="Exploited only", variable=self.var_kev_only).pack(side="left", padx=(12, 0))
             ttk.Checkbutton(opts, text="New only", variable=self.var_new_only).pack(side="left", padx=(12, 0))
             ttk.Label(opts, text="   Search:").pack(side="left")
@@ -2145,7 +2282,7 @@ if tk is not None:
             pw = ttk.PanedWindow(tab, orient="vertical")
             pw.pack(fill="both", expand=True)
             tf = ttk.Frame(pw)
-            self.tree = ttk.Treeview(tf, columns=[c[0] for c in self.COLS], show="headings", selectmode="browse")
+            self.tree = ttk.Treeview(tf, columns=[c[0] for c in self.COLS], show="headings", selectmode="extended")
             for cid, label, width in self.COLS:
                 self.tree.heading(cid, text=label, command=lambda c=cid: self.sort_by(c))
                 self.tree.column(cid, width=width, minwidth=40, stretch=(cid == "title"))
@@ -2162,6 +2299,15 @@ if tk is not None:
             tf.columnconfigure(0, weight=1)
             self.tree.bind("<<TreeviewSelect>>", lambda e: self.show_detail())
             self.tree.bind("<Double-1>", lambda e: self.open_primary())
+            self._bind_copy(self.tree, self.copy_rows)
+            self._context_menu(self.tree, [
+                ("Copy selected rows", self.copy_rows),
+                ("Copy ID / CVE", lambda: self._clip("\n".join(f.id for f in self._selected_all()))),
+                ("Copy fix command", lambda: self._clip("\n".join(dict.fromkeys(
+                    f.remediation for f in self._selected_all() if f.remediation)))),
+                ("Copy all rows shown", lambda: self.copy_rows(all_rows=True)),
+                None,
+                ("Open in browser", self.open_primary)])
             pw.add(tf, weight=3)
             self.detail = self._text(pw, height=10)
             pw.add(self.detail.master, weight=1)
@@ -2197,6 +2343,13 @@ if tk is not None:
             self.kev_tree.pack(side="left", fill="both", expand=True)
             ks.pack(side="right", fill="y")
             self.kev_tree.bind("<Double-1>", lambda e: self.open_kev())
+            self.kev_tree.configure(selectmode="extended")
+            self._bind_copy(self.kev_tree, self.copy_kev_rows)
+            self._context_menu(self.kev_tree, [
+                ("Copy selected rows", self.copy_kev_rows),
+                ("Copy CVE", lambda: self._clip("\n".join(
+                    self.kev_tree.set(i, "cve") for i in self.kev_tree.selection()))),
+                None, ("Details / open on NVD", self.open_kev)])
 
             # system & log
             tab = ttk.Frame(nb)
@@ -2227,9 +2380,78 @@ if tk is not None:
             for p, (fg, bg) in PRIO_COLORS.items():
                 t.tag_configure(f"p{p}", foreground=fg, font=self.fonts["bold"])
             t.tag_bind("link", "<Enter>", lambda e: t.configure(cursor="hand2"))
-            t.tag_bind("link", "<Leave>", lambda e: t.configure(cursor=""))
-            t.configure(state="disabled")
+            t.tag_bind("link", "<Leave>", lambda e: t.configure(cursor="xterm"))
+            t.tag_raise("sel")
+            t.configure(state="disabled", cursor="xterm", exportselection=True,
+                        selectbackground="#bfdbfe", selectforeground="#111827", inactiveselectbackground="#bfdbfe")
+            # read-only, but you can select with the mouse and copy (Ctrl+C / right-click)
+            t.bind("<Button-1>", lambda e: t.focus_set(), add="+")
+            self._bind_copy(t, lambda: self._copy_text(t))
+            for seq in ("<Control-a>", "<Control-A>", "<Command-a>"):
+                t.bind(seq, lambda e: (t.tag_add("sel", "1.0", "end-1c"), "break")[1])
+            self._context_menu(t, [
+                ("Copy", lambda: self._copy_text(t)),
+                ("Select all", lambda: t.tag_add("sel", "1.0", "end-1c")),
+                ("Copy everything", lambda: self._clip(t.get("1.0", "end-1c")))])
             return t
+
+        # ---- copy support ----
+        def _clip(self, text: str) -> None:
+            if not text:
+                return
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            n = text.count("\n") + 1
+            self.var_status.set(f"Copied {n} line{'s' if n != 1 else ''} to the clipboard.")
+
+        def _copy_text(self, t: tk.Text) -> None:
+            try:
+                self._clip(t.get("sel.first", "sel.last"))
+            except tk.TclError:
+                self._clip(t.get("1.0", "end-1c"))   # nothing selected: copy it all
+
+        def _bind_copy(self, widget, fn) -> None:
+            for seq in ("<Control-c>", "<Control-C>", "<Command-c>", "<Control-Insert>"):
+                widget.bind(seq, lambda e: (fn(), "break")[1])
+
+        def _context_menu(self, widget, items) -> None:
+            menu = tk.Menu(widget, tearoff=0)
+            for it in items:
+                if it is None:
+                    menu.add_separator()
+                else:
+                    menu.add_command(label=it[0], command=it[1])
+
+            def popup(e):
+                if isinstance(widget, ttk.Treeview):
+                    row = widget.identify_row(e.y)
+                    if row and row not in widget.selection():
+                        widget.selection_set(row)
+                widget.focus_set()
+                try:
+                    menu.tk_popup(e.x_root, e.y_root)
+                finally:
+                    menu.grab_release()
+            widget.bind("<Button-3>", popup)
+            if sys.platform == "darwin":
+                widget.bind("<Button-2>", popup)
+
+        def _selected_all(self) -> List[Finding]:
+            return [self._row_map[i] for i in self.tree.selection() if i in self._row_map]
+
+        def copy_rows(self, all_rows: bool = False) -> None:
+            ids = self.tree.get_children() if all_rows else self.tree.selection()
+            if not ids:
+                return
+            header = "\t".join(c[1] for c in self.COLS)
+            lines = ["\t".join(str(v) for v in self.tree.item(i, "values")) for i in ids]
+            self._clip("\n".join([header] + lines if (all_rows or len(lines) > 1) else lines))
+
+        def copy_kev_rows(self) -> None:
+            ids = self.kev_tree.selection()
+            if ids:
+                self._clip("\n".join("\t".join(str(v) for v in self.kev_tree.item(i, "values")) for i in ids))
 
         def _link(self, t: tk.Text, url: str, label: Optional[str] = None):
             tag = f"lnk{self._link_n}"
@@ -2301,11 +2523,15 @@ if tk is not None:
             self.btn_scan.configure(state="normal", text="Scan again")
             if IS_WINDOWS and res.extra.get("msrc_products"):
                 self.cmb_product.configure(values=["Auto-detect"] + res.extra["msrc_products"])
-            counts = {p: sum(1 for f in res.findings if f.priority == p and f.fix_available) for p in (1, 2, 3, 4)}
+            sm = summarize(res)
+            counts = sm["p"]
             for p in (1, 2, 3, 4):
                 self.card_vars[p].set(str(counts[p]))
-            self.card_vars["kev"].set(str(sum(1 for f in res.findings if f.kev)))
-            self.card_vars["ready"].set(str(sum(1 for f in res.findings if f.update_ready.startswith("Yes"))))
+            self.card_vars["kev"].set(str(sm["kev"]))
+            self.card_vars["watch"].set(str(sm["watch"]))
+            self.card_vars["ready"].set(str(sm["updates"]))
+            self.card_labels["ready"].set(f"Updates to install\n(fixes {sm['ready_issues']} issues)")
+            self.card_labels["watch"].set(f"Watch list (no fix yet)\n+ {sm['minor']} minor, hidden")
             self.refresh_findings()
             self.refresh_actions()
             self.refresh_kev()
@@ -2323,7 +2549,12 @@ if tk is not None:
             for f in self.result.findings:
                 if f.priority > maxp:
                     continue
-                if self.var_hide_nofix.get() and not f.fix_available:
+                view = self.var_view.get()
+                if view == self.VIEWS[0] and not f.fix_available:
+                    continue
+                if view == self.VIEWS[1] and f.fix_available:
+                    continue
+                if f.minor and not self.var_minor.get() and not f.kev:
                     continue
                 if self.var_kev_only.get() and not f.kev:
                     continue
@@ -2355,7 +2586,8 @@ if tk is not None:
                     "" if f.cvss is None else f"{f.cvss:.1f}", f.severity, f.title))
             if self.result:
                 total = len(self.result.findings)
-                self.var_status.set(f"Showing {len(rows)} of {total} findings · scanned {self.result.finished}")
+                self.var_status.set(f"Showing {len(rows)} of {total} findings ({self.var_view.get().lower()}) · "
+                                    f"select rows and press Ctrl+C, or right-click, to copy · scanned {self.result.finished}")
             if rows:
                 self.tree.selection_set("0")
 
@@ -2382,11 +2614,19 @@ if tk is not None:
             if f.kev:
                 t.insert("end", "⚠ Known to be exploited in the wild. ", "kev")
                 t.insert("end", (f.kev_note or "") + "\n")
+            if f.minor:
+                t.insert("end", "Minor: your distribution rates this as unimportant (often it doesn't affect how the "
+                                "package is built or used). No action needed.\n", "muted")
+            elif f.watch:
+                t.insert("end", "Watch list: no fix has been released for your system yet. Nothing to install - keep "
+                                "updating normally and it will be fixed when a patch arrives. If this package is "
+                                "exposed to the internet and you don't need it, consider removing it.\n", "muted")
             if f.first_seen:
                 t.insert("end", f"First seen on this computer: {f.first_seen}" + ("  (new)" if f.is_new else "") + "\n", "muted")
             rows = [("Package / product", f.package), ("Installed", f.installed),
                     ("Fixed in", f.fixed or "No fix published yet"), ("Update ready", f.update_ready),
-                    ("Severity", f.severity + (f" (CVSS {f.cvss})" if f.cvss is not None else "")),
+                    ("Severity", f.severity + (f" (CVSS {f.cvss})" if f.cvss is not None else "")
+                     + (f" - {f.severity_source}" if f.severity_source else "")),
                     ("Exploit probability (EPSS, 30 days)", "" if f.epss is None else f"{f.epss:.2%}"),
                     ("CVEs", ", ".join(f.cves[:20]) + (" …" if len(f.cves) > 20 else "")),
                     ("Vendor advisories", ", ".join(f.advisories[:10])),
@@ -2653,8 +2893,12 @@ def cli(args) -> int:
             print(f"     {a.detail}")
         for c in a.commands:
             print(f"       $ {c}")
-    fixable = [f for f in res.findings if f.fix_available or args.all]
-    print(f"\nFindings ({len(fixable)} shown of {len(res.findings)}; --all to include no-fix items)")
+    sm = summarize(res)
+    print(f"\nSummary: {sm['updates']} updates to install (fixing {sm['ready_issues']} issues) | "
+          + ", ".join(f"{PRIORITY_LABELS[p]}: {n}" for p, n in sm["p"].items())
+          + f" | watch list (no fix yet): {sm['watch']} | minor (hidden): {sm['minor']}")
+    fixable = [f for f in res.findings if (f.fix_available and not f.minor) or f.kev or args.all]
+    print(f"\nFindings ({len(fixable)} shown of {len(res.findings)}; --all to include the watch list and minor items)")
     for f in fixable[: args.limit]:
         flag = " [EXPLOITED]" if f.kev else ""
         epss = "" if f.epss is None else f" EPSS {f.epss:.0%}"
@@ -2675,7 +2919,7 @@ def main() -> int:
     ap.add_argument("--months", type=int, default=3, help="Windows: Patch Tuesday releases to check (default 3)")
     ap.add_argument("--product", help="Windows: override the MSRC product name")
     ap.add_argument("--limit", type=int, default=60, help="CLI: max findings to print")
-    ap.add_argument("--all", action="store_true", help="CLI: include vulnerabilities with no fix yet")
+    ap.add_argument("--all", action="store_true", help="CLI: include the watch list (no fix yet) and minor items")
     ap.add_argument("-v", "--verbose", action="store_true")
     bg = ap.add_argument_group("background checks")
     bg.add_argument("--check", action="store_true",
