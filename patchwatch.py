@@ -562,16 +562,11 @@ def osv_distro_rating(v: dict, name: str, eco: str) -> str:
     for s in v.get("severity") or []:
         if s.get("type") == "Ubuntu" and s.get("score"):
             return str(s["score"]).strip().lower()
-    for exact in (True, False):
-        for aff in v.get("affected") or []:
-            pkg = aff.get("package") or {}
-            e = pkg.get("ecosystem", "")
-            if pkg.get("name") != name or (e != eco if exact else e.split(":")[0] != eco.split(":")[0]):
-                continue
-            es = aff.get("ecosystem_specific") or {}
-            r = es.get("urgency") or es.get("priority") or es.get("severity")
-            if r:
-                return str(r).strip().lower().rstrip("*")
+    for aff in _osv_entries(v, name, eco):
+        es = aff.get("ecosystem_specific") or {}
+        r = es.get("urgency") or es.get("priority") or es.get("severity")
+        if r:
+            return str(r).strip().lower().rstrip("*")
     return ""
 
 
@@ -612,26 +607,27 @@ def apply_distro_rating(f: Finding, distro: str) -> None:
         f.severity_source = f"{distro} rating: {r}"
 
 
-def osv_fixed_version(v: dict, name: str, eco: str) -> str:
-    def fixes(match_exact: bool) -> List[str]:
-        found = []
-        for aff in v.get("affected") or []:
-            pkg = aff.get("package") or {}
-            if pkg.get("name") != name:
-                continue
-            e = pkg.get("ecosystem", "")
-            if match_exact and e != eco:
-                continue
-            if not match_exact and e.split(":")[0] != eco.split(":")[0]:
-                continue
-            for rng in aff.get("ranges") or []:
-                for ev in rng.get("events") or []:
-                    if "fixed" in ev:
-                        found.append(ev["fixed"])
-        return found
+def _osv_entries(v: dict, name: str, eco: str) -> list:
+    """Affected entries for this package in *this* release. Only if the record has no entry for this
+    release at all do we fall back to other releases of the same distribution (e.g. Debian:13 -> Debian)."""
+    same_pkg = [a for a in v.get("affected") or [] if (a.get("package") or {}).get("name") == name]
+    exact = [a for a in same_pkg if (a.get("package") or {}).get("ecosystem", "") == eco]
+    if exact:
+        return exact
+    base = eco.split(":")[0]
+    return [a for a in same_pkg if (a.get("package") or {}).get("ecosystem", "") in (base, "")]
 
-    f = fixes(True) or fixes(False)
-    return f[-1] if f else ""
+
+def osv_fixed_version(v: dict, name: str, eco: str) -> str:
+    """The fixed version for this release, or "" if this release has no fix yet.
+    Never borrows a fix from another release (e.g. Debian testing) - that fix isn't installable here."""
+    found = []
+    for aff in _osv_entries(v, name, eco):
+        for rng in aff.get("ranges") or []:
+            for ev in rng.get("events") or []:
+                if "fixed" in ev:
+                    found.append(ev["fixed"])
+    return found[-1] if found else ""
 
 
 def osv_summary(v: dict) -> str:
