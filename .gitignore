@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.patchwatch-cache/
+patchwatch-*.html
+patchwatch-*.csv
+patchwatch-*.json
+latest-report.*
+.venv/
+.DS_Store
