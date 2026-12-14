@@ -64,7 +64,7 @@ jobs:
 
       - name: Smoke test (binary exists; CLI help works)
         run: |
-          test $(stat -c %s dist/PatchWatch -o size) -gt 100000
+          test "$(stat -c %s dist/PatchWatch)" -gt 100000
           dist/PatchWatch --help
 
       - uses: actions/upload-artifact@v4
