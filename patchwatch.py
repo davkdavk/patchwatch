@@ -1948,6 +1948,8 @@ def background_check(echo: bool = False) -> int:
 
 
 def check_command(windowless: bool = True) -> List[str]:
+    if getattr(sys, "frozen", False):  # running as a PyInstaller exe: schedule the exe itself
+        return [sys.executable, "--check"]
     exe = sys.executable
     if IS_WINDOWS and windowless:
         cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
